@@ -907,6 +907,25 @@ class ReactorDiscovery(MergeCase):
         self.assert_fails()
         self.assertIn("outside path_prefix", self.log)
 
+    def test_modules_sharing_a_linked_pom_stay_distinct(self) -> None:
+        """Each module has its own BOM, whichever file its POM is."""
+        reactor(self.top)
+        place(self.top, "copy", None)
+        (self.top / "copy" / "pom.xml").unlink()
+        (self.top / "copy" / "pom.xml").symlink_to(self.top / "api" / "pom.xml")
+
+        _ = self.merge()
+
+        self.assert_fails()
+        self.assertIn(": copy.", self.log)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            result = maven_guard.main(
+                ["--top", str(self.top)]
+                + ["--output", str(self.top / "copy" / "target" / "bom.json")]
+            )
+        self.assertEqual(result, 1, stdout.getvalue())
+
     def test_refuses_an_output_on_a_module_bom(self) -> None:
         """maven_guard knows a module by the reactor, not its POM name."""
         reactor(self.top)

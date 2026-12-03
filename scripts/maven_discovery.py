@@ -250,6 +250,15 @@ def within(path: str, top: str) -> bool:
     return real == root or real.startswith(root + os.sep)
 
 
+def identity(path: str) -> tuple[str, str]:
+    """Key a POM by its resolved directory as well as itself.
+
+    Modules whose POMs link to one file are distinct modules, each with
+    its own target/bom.json.
+    """
+    return os.path.realpath(os.path.dirname(path)), os.path.realpath(path)
+
+
 def reactor(top: str, pom: str) -> list[Pom]:
     """Read the reactor rooted at ``top/pom``, required modules first."""
     root = os.path.join(top, pom)
@@ -261,14 +270,14 @@ def reactor(top: str, pom: str) -> list[Pom]:
             + " modules from it."
         )
     poms: list[Pom] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     queue = deque([(root, True)])
     optional: list[str] = []
     while queue or optional:
         if not queue:
             queue.append((optional.pop(0), False))
         path, listed = queue.popleft()
-        key = os.path.realpath(path)
+        key = identity(path)
         if key in seen:
             continue
         # The directory as well as the POM: a linked POM could pass,
@@ -317,9 +326,9 @@ def required(poms: list[Pom], top: str) -> set[str]:
     path_prefix, such as one Maven resolves from a repository, might,
     so its children stay required.
     """
-    by_path = {os.path.realpath(found.path): found for found in poms}
+    by_path = {identity(found.path): found for found in poms}
 
-    def has_dependencies(found: Pom, visiting: frozenset[str]) -> bool:
+    def has_dependencies(found: Pom, visiting: frozenset[tuple[str, str]]) -> bool:
         if found.declares_dependencies:
             return True
         if found.parent is None:
@@ -333,7 +342,7 @@ def required(poms: list[Pom], top: str) -> set[str]:
             target = os.path.join(target, "pom.xml")
         if not (within(target, top) and os.path.isfile(target)):
             return True
-        key = os.path.realpath(target)
+        key = identity(target)
         if key in visiting:
             return False
         if key not in by_path:

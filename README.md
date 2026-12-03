@@ -508,6 +508,8 @@ to 3.15.
 | fail_on_error           | False    | `true`              | Fail the action if SBOM generation encounters errors                                                               |
 | syft_version            | False    | `''`                | Syft version to download (defaults to the installer's pinned version)                                              |
 | merge_root_name         | False    | `github.repository` | Merge mode: name of the merged document's root, `reactor:<name>`                                                   |
+| merge_pom_file          | False    | `pom.xml`           | Merge mode: reactor POM naming the modules to merge, relative to `path_prefix`                                     |
+| merge_missing_policy    | False    | `fail`              | Merge mode: `fail` or `warn` when a required reactor module left no BOM to merge                                   |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1153,7 +1155,7 @@ rather than quiet successes.
 | artifact_paths          | Image mode: newline-separated files written, manifest included        |
 | merge_bom_count         | Merge mode: number of module BOMs merged                              |
 | merge_module_count      | Merge mode: number of modules in the merged document                  |
-| merge_missing_bom_count | Merge mode: number of `pom.xml` directories with no `target/bom.json` |
+| merge_missing_bom_count | Merge mode: number of reactor modules with no `target/bom.json`       |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1545,31 +1547,57 @@ these ways:
   rather than a second Maven run.
 - It needs no JDK, no Maven and no network: the BOMs are already on
   disk.
-- A module that skips deploy and writes no BOM of its own appears
-  as a scoped component of the modules depending on it, rather than
-  as a module. On opendaylight/netconf these are the shaded
-  jars, `shaded-sshd-jar` and `shaded-exificient-jar`.
+- `makeBom` also skips a module that skips deploy unless the build
+  passes `-Dcyclonedx.skipNotDeployed=false`. Such a module leaves a
+  gap that fails the merge (see [Discovery](#discovery)); under
+  `merge_missing_policy: warn` it appears instead as a scoped
+  component of the modules depending on it. On opendaylight/netconf
+  these are the shaded jars, `shaded-sshd-jar` and
+  `shaded-exificient-jar`.
 
 ### Discovery
 
-The merge walks from `path_prefix`, which must resolve within the
-workspace. A module is a directory holding a `pom.xml` with a
-`target/bom.json` beside it. The walk prunes `target`, `.git` and
-`src/it` subtrees, the last being where `maven-invoker-plugin` runs
-its projects in place. A Maven repository inside the workspace holds
-`*.pom` files and never `pom.xml`, so it yields no false modules.
-Modules a reactor names beside its root (`../core`) need
-`path_prefix: .`.
+The reactor POM names the modules: `merge_pom_file`, relative to
+`path_prefix`, which must resolve within the workspace. The merge
+follows its `<modules>` (or Maven 4 `<subprojects>`) recursively, by
+directory or by POM file, and finds each module's `target/bom.json`.
+It parses the POMs without running Maven, so a module path holding a
+`${...}` property, a POM that is not well-formed or declares a
+document type, a listed module with no POM, and one resolving outside
+`path_prefix` each fail the run by name. Nothing outside the reactor
+counts: a project `maven-invoker-plugin` runs under `src/it`, a
+stray `target/bom.json` and a Maven repository inside the workspace
+yield no module, while a module the reactor lists under `src/it`
+merges like any other. Modules a reactor names beside its root
+(`../core`) need `path_prefix: .` and `merge_pom_file` naming the
+root, such as `reactor/pom.xml`.
+
+Every module the reactor builds must leave a BOM, so a gap in the
+merged document is a gap in the build rather than a silent omission.
+Two kinds of module are optional, merging when they wrote a BOM:
+
+- Modules that a `<profile>` lists and the reactor does not, since
+  the build may not have activated it.
+- `pom`-packaged modules (aggregators and parents) that neither
+  declare nor inherit a dependency, so have nothing to scan. A parent
+  that the merge cannot read within `path_prefix`, such as one Maven
+  resolves from a repository through an empty `<relativePath/>`, may
+  carry dependencies, so its children stay required.
 
 The merge skips, with a warning, a `target/bom.json` the repository
 tracks, or one that it reaches through a symbolic link (`target` or
 `bom.json` itself), since neither counts as this build's output. An
 `output_directory` and `filename_prefix` that name a module's
-`target/bom.json` fail the run before it clears that file. A
-`pom.xml` directory with no BOM counts towards
-`merge_missing_bom_count`; an aggregator root that does not bind
-`makeBom` lands there too. With no BOM at all the merge fails,
-honouring `fail_on_error`.
+`target/bom.json` fail the run before it clears that file. Each
+reactor module with no BOM counts towards `merge_missing_bom_count`.
+A required module whose BOM did not merge, for want of one or
+because the merge skipped it, fails the run under
+`merge_missing_policy: fail`, the default, naming every such module;
+`warn` merges the rest with a warning per module. A build narrowing
+the reactor with `-pl` leaves the modules it skipped without BOMs, so
+it needs `warn` or a `merge_pom_file` listing what it built and
+nothing else.
+With no BOM at all the merge fails, honouring `fail_on_error`.
 
 ### The merged document
 

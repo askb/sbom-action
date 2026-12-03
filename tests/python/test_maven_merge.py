@@ -314,7 +314,7 @@ class SbomMerge(MergeCase):
         git("init", "-q", str(self.top))
         git("-C", str(self.top), "add", "archived/old")
 
-        _ = self.merge()
+        _ = self.merge(None, "--missing-policy", "warn")
 
         self.assert_passes()
         self.assertEqual(self.refs(), sorted([API, IMPL, GUAVA, NETTY]))
@@ -331,7 +331,7 @@ class SbomMerge(MergeCase):
             git("init", "-q", str(repo))
         git("-C", str(self.top / "lib"), "add", "old")
 
-        _ = self.merge()
+        _ = self.merge(None, "--missing-policy", "warn")
 
         self.assert_passes()
         self.assertIn("lib/old/target/bom.json", self.log)
@@ -563,7 +563,7 @@ class SbomMergeContract(MergeCase):
             outside / "bom.json"
         )
 
-        _ = self.merge()
+        _ = self.merge(None, "--missing-policy", "warn")
 
         self.assert_passes()
         self.assertNotIn(NETTY, self.refs())
@@ -620,7 +620,7 @@ class SbomMergeContract(MergeCase):
         reactor(self.top)
         place(self.top, "nobom", None)
 
-        _ = self.merge()
+        _ = self.merge(None, "--missing-policy", "warn")
 
         self.assert_passes()
         self.assertEqual(
@@ -635,6 +635,7 @@ class SbomMergeContract(MergeCase):
             },
         )
         self.assertIn("No BOM: nobom", self.log)
+        self.assertIn("::warning::The reactor module nobom left no BOM", self.log)
         self.assertIn(
             "merged 2 module BOMs into 2 modules and 2 other components", self.log
         )
@@ -761,7 +762,6 @@ class ReactorDiscovery(MergeCase):
         """Merge the workspace under the warn policy."""
         return self.merge(None, "--missing-policy", "warn")
 
-    @unittest.expectedFailure
     def test_fails_closed_on_a_module_without_a_bom(self) -> None:
         """A reactor module that wrote no BOM leaves a gap, so it fails."""
         reactor(self.top)
@@ -773,7 +773,6 @@ class ReactorDiscovery(MergeCase):
         self.assertIn("nobom", self.log)
         self.assertIn("merge_missing_policy", self.log)
 
-    @unittest.expectedFailure
     def test_warns_of_a_module_without_a_bom(self) -> None:
         """The warn policy merges the rest and names the gap."""
         reactor(self.top)
@@ -785,7 +784,6 @@ class ReactorDiscovery(MergeCase):
         self.assertIn("::warning::The reactor module nobom left no BOM", self.log)
         self.assertEqual(self.refs(), sorted([API, IMPL, GUAVA, NETTY]))
 
-    @unittest.expectedFailure
     def test_a_skipped_bom_is_a_gap(self) -> None:
         """A module whose only BOM is tracked has no BOM from this build."""
         reactor(self.top)
@@ -820,7 +818,6 @@ class ReactorDiscovery(MergeCase):
         self.assertIn("No BOM: extra", self.log)
         self.assertEqual(self.report()["missing_count"], 2, "the root and extra")
 
-    @unittest.expectedFailure
     def test_an_aggregator_with_dependencies_is_required(self) -> None:
         """A pom-packaged module that has or may inherit dependencies is."""
         dependency = (
@@ -849,7 +846,6 @@ class ReactorDiscovery(MergeCase):
                 self.assert_fails()
                 self.assertIn(f": {module}.", self.log)
 
-    @unittest.expectedFailure
     def test_ignores_projects_outside_the_reactor(self) -> None:
         """A built project no POM lists is not this reactor's module."""
         reactor(self.top)
@@ -862,7 +858,6 @@ class ReactorDiscovery(MergeCase):
         self.assertNotIn("orphan", self.log)
         self.assertNotIn(orphan, self.refs())
 
-    @unittest.expectedFailure
     def test_merges_a_listed_module_under_src_it(self) -> None:
         """The reactor, not a directory name, decides what is a module."""
         reactor(self.top)
@@ -873,7 +868,6 @@ class ReactorDiscovery(MergeCase):
         self.assert_passes()
         self.assertIn("Merged impl/src/it/sample/target/bom.json", self.log)
 
-    @unittest.expectedFailure
     def test_follows_nested_modules_by_directory_or_file(self) -> None:
         """A module lists its own modules, by directory or by POM file."""
         reactor(self.top)
@@ -893,7 +887,6 @@ class ReactorDiscovery(MergeCase):
         self.assert_passes()
         self.assertIn("Merged group/leaf/target/bom.json", self.log)
 
-    @unittest.expectedFailure
     def test_reads_the_reactor_the_pom_argument_names(self) -> None:
         """--pom picks the reactor POM, relative to the top."""
         reactor(self.top)
@@ -904,7 +897,6 @@ class ReactorDiscovery(MergeCase):
         self.assert_passes()
         self.assertEqual(self.refs(), sorted([API, GUAVA]))
 
-    @unittest.expectedFailure
     def test_fails_on_a_reactor_it_cannot_read(self) -> None:
         """A missing, malformed or unresolvable reactor fails by name."""
         outside = self.top.parent / "outside"

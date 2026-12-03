@@ -3,17 +3,25 @@
 
 """Find the module BOMs a Maven build wrote, for maven_merge.
 
-Each module whose build binds cyclonedx-maven-plugin's makeBom leaves
-target/bom.json beside its pom.xml. A BOM the repository owning its
-module tracks, or one behind a symlink, is not the build's output and
-is skipped with a warning.
+The reactor POM names the modules: those under <modules> (or Maven 4's
+<subprojects>), followed recursively. Each module whose build binds
+cyclonedx-maven-plugin's makeBom leaves target/bom.json beside its POM.
+A BOM the repository owning its module tracks, or one behind a symlink,
+is not the build's output and is skipped with a warning.
+
+A module only a profile lists may not have been built, and a pom-packaged
+module that neither declares nor inherits a dependency has nothing to
+scan; neither is required to write a BOM. Every other
+module is, so a gap in the merged document is a gap in the build.
 """
 
 from __future__ import annotations
 
 import os
 import subprocess
+from collections import deque
 from dataclasses import dataclass, field
+from xml.etree import ElementTree
 
 BOM = os.path.join("target", "bom.json")
 
@@ -81,35 +89,224 @@ def git_tracked(module: str) -> bool | None:
     return bool(listed)
 
 
+class ReactorError(Exception):
+    """The reactor POM cannot be read or names a module it must not."""
+
+
 @dataclass
 class Discovery:
-    """What the walk found under the top directory."""
+    """What the reactor's modules left behind.
+
+    ``gaps`` lists each required module whose BOM did not merge: it
+    wrote none, or its BOM was skipped as tracked or linked.
+    """
 
     boms: list[str] = field(default_factory=lambda: list[str]())
     tracked: list[str] = field(default_factory=lambda: list[str]())
     linked: list[str] = field(default_factory=lambda: list[str]())
     missing: list[str] = field(default_factory=lambda: list[str]())
+    gaps: list[str] = field(default_factory=lambda: list[str]())
 
 
-def discover(top: str) -> Discovery:
-    """Find each module's BOM under ``top``, in a stable order."""
-    found = Discovery()
-    for path, dirs, files in os.walk(top):
-        in_src = os.path.basename(path) == "src"
-        dirs[:] = sorted(
-            name
-            for name in dirs
-            if name not in ("target", ".git") and not (in_src and name == "it")
+@dataclass
+class Pom:
+    """What discovery reads from one module's POM."""
+
+    path: str
+    directory: str
+    listed: bool
+    modules: list[str]
+    optional_modules: list[str]
+    aggregator: bool
+    declares_dependencies: bool
+    # The parent's relativePath; None without a parent.
+    parent: str | None
+
+
+def local(tag: str) -> str:
+    """Drop the namespace from an element tag: POM 4.0.0, 4.1.0 or none."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def children(element: ElementTree.Element, *path: str) -> list[ElementTree.Element]:
+    """Follow ``path`` by local names from ``element``."""
+    found = [element]
+    for name in path:
+        found = [child for node in found for child in node if local(child.tag) == name]
+    return found
+
+
+def text(element: ElementTree.Element) -> str:
+    """Return an element's stripped text."""
+    return (element.text or "").strip()
+
+
+def read_pom(path: str, top: str, listed: bool) -> Pom:
+    """Parse the POM at ``path``, naming it relative to ``top`` on error."""
+    name = relative(path, top)
+    try:
+        with open(path, "rb") as handle:
+            content = handle.read()
+    except OSError as error:
+        raise ReactorError(f"Cannot read {name}: {error.strerror}.") from error
+    # No POM carries a document type, and refusing one keeps entity
+    # expansion out of a parser fed a checkout's contents.
+    if b"<!DOCTYPE" in content or b"<!ENTITY" in content:
+        raise ReactorError(f"{name} declares a document type; a POM carries none.")
+    try:
+        project = ElementTree.fromstring(content)
+    except ElementTree.ParseError as error:
+        raise ReactorError(f"{name} is not well-formed XML: {error}.") from error
+    if local(project.tag) != "project":
+        raise ReactorError(f"{name} is not a Maven POM: its root is not <project>.")
+
+    def module_paths(*base: str) -> list[str]:
+        return [
+            text(entry)
+            for kind, item in (("modules", "module"), ("subprojects", "subproject"))
+            for entry in children(project, *base, kind, item)
+        ]
+
+    packaging = [text(entry) for entry in children(project, "packaging")]
+    dependencies = children(project, "dependencies", "dependency") + children(
+        project, "profiles", "profile", "dependencies", "dependency"
+    )
+    parent = None
+    parents = children(project, "parent")
+    if parents:
+        relative_paths = children(parents[0], "relativePath")
+        parent = (
+            text(relative_paths[0]) if relative_paths else os.path.join("..", "pom.xml")
         )
-        if "pom.xml" not in files:
+    return Pom(
+        path=path,
+        directory=os.path.dirname(path),
+        listed=listed,
+        modules=module_paths(),
+        optional_modules=module_paths("profiles", "profile"),
+        aggregator=packaging == ["pom"],
+        declares_dependencies=bool(dependencies),
+        parent=parent,
+    )
+
+
+def module_pom(base: str, entry: str, owner: str) -> str:
+    """Resolve the module ``entry`` a POM in ``base`` lists to its POM file."""
+    if not entry or "${" in entry:
+        raise ReactorError(
+            f"{owner} lists the module '{entry}', which discovery cannot"
+            + " resolve without Maven; list it by a literal path."
+        )
+    target = os.path.normpath(os.path.join(base, entry))
+    return target if os.path.isfile(target) else os.path.join(target, "pom.xml")
+
+
+def within(path: str, top: str) -> bool:
+    """Whether ``path``, links resolved, lies under ``top``."""
+    real, root = os.path.realpath(path), os.path.realpath(top)
+    return real == root or real.startswith(root + os.sep)
+
+
+def reactor(top: str, pom: str) -> list[Pom]:
+    """Read the reactor rooted at ``top/pom``, required modules first."""
+    root = os.path.join(top, pom)
+    if not within(root, top):
+        raise ReactorError(f"The reactor POM {pom} lies outside path_prefix.")
+    if not os.path.isfile(root):
+        raise ReactorError(
+            f"No reactor POM at {relative(root, top)}; merge mode reads the"
+            + " modules from it."
+        )
+    poms: list[Pom] = []
+    seen: set[str] = set()
+    queue = deque([(root, True)])
+    optional: list[str] = []
+    while queue or optional:
+        if not queue:
+            queue.append((optional.pop(0), False))
+        path, listed = queue.popleft()
+        key = os.path.realpath(path)
+        if key in seen:
             continue
+        if not within(path, top):
+            raise ReactorError(
+                f"The reactor lists {relative(path, top)}, outside path_prefix."
+            )
+        if not os.path.isfile(path):
+            if listed:
+                raise ReactorError(
+                    f"The reactor lists {relative(path, top)}, which does not exist."
+                )
+            continue
+        seen.add(key)
+        found = read_pom(path, top, listed)
+        poms.append(found)
+        owner = relative(path, top)
+        for entry in found.modules:
+            queue.append((module_pom(found.directory, entry, owner), listed))
+        optional.extend(
+            module_pom(found.directory, entry, owner)
+            for entry in found.optional_modules
+        )
+    return poms
+
+
+def required(poms: list[Pom], top: str) -> set[str]:
+    """Name the directories of the modules that must write a BOM.
+
+    A pom-packaged module is optional only when neither it nor any
+    parent declares a dependency; a parent discovery cannot read from
+    path_prefix, such as one Maven resolves from a repository, might,
+    so its children stay required.
+    """
+    by_path = {os.path.realpath(found.path): found for found in poms}
+
+    def has_dependencies(found: Pom, visiting: frozenset[str]) -> bool:
+        if found.declares_dependencies:
+            return True
+        if found.parent is None:
+            return False
+        # An empty relativePath has Maven resolve the parent from a
+        # repository, out of discovery's sight.
+        if not found.parent:
+            return True
+        target = os.path.normpath(os.path.join(found.directory, found.parent))
+        if not os.path.isfile(target):
+            target = os.path.join(target, "pom.xml")
+        if not (within(target, top) and os.path.isfile(target)):
+            return True
+        key = os.path.realpath(target)
+        if key in visiting:
+            return False
+        if key not in by_path:
+            by_path[key] = read_pom(target, top, False)
+        return has_dependencies(by_path[key], visiting | {key})
+
+    return {
+        found.directory
+        for found in poms
+        if found.listed
+        and not (found.aggregator and not has_dependencies(found, frozenset()))
+    }
+
+
+def discover(top: str, pom: str = "pom.xml") -> Discovery:
+    """Find each reactor module's BOM under ``top``, in reactor order."""
+    found = Discovery()
+    poms = reactor(top, pom)
+    needed = required(poms, top)
+    # Two POMs in one directory share its target/bom.json.
+    for path in dict.fromkeys(module.directory for module in poms):
         bom = os.path.join(path, BOM)
+        gap = path in needed
         # git checks the alias, not what a link points at, so a linked
         # target or BOM could pass off a tracked file, or one outside
         # path_prefix, as this build's output.
         linked = os.path.islink(os.path.dirname(bom)) or os.path.islink(bom)
         if not (os.path.lexists(bom) if linked else os.path.isfile(bom)):
             found.missing.append(path)
+            if gap:
+                found.gaps.append(path)
             continue
         state = True if linked else git_tracked(path)
         if state:
@@ -119,6 +316,8 @@ def discover(top: str) -> Discovery:
                 + " so it is not trusted as this build's output."
             )
             (found.linked if linked else found.tracked).append(bom)
+            if gap:
+                found.gaps.append(path)
             continue
         if state is None:
             warn(

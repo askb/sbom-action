@@ -5394,13 +5394,22 @@ jobs:
       # refuses every other backend and build tool, the inputs that
       # shape a build it does not run, and any format but JSON. Its
       # fixtures are written here: one module BOM at CycloneDX 1.6, a
-      # Maven project that wrote none, and a Gradle project.
+      # Maven project that wrote none, a reactor with one module that
+      # wrote none, and a Gradle project.
       - name: "Create merge mode fixtures"
         shell: bash
         run: |
           # Create merge mode fixtures
-          mkdir -p merge-one/target merge-none merge-gradle
-          touch merge-one/pom.xml merge-none/pom.xml
+          mkdir -p merge-one/target merge-none merge-gradle \
+            merge-gap/one/target merge-gap/two
+          jar_pom='<project><modelVersion>4.0.0</modelVersion></project>'
+          for pom in merge-one merge-none merge-gap/one merge-gap/two; do
+            printf '%s\n' "${jar_pom}" > "${pom}/pom.xml"
+          done
+          printf '%s\n' '<project><modelVersion>4.0.0</modelVersion>' \
+            '<packaging>pom</packaging><modules><module>one</module>' \
+            '<module>two</module></modules></project>' \
+            > merge-gap/pom.xml
           touch merge-gradle/build.gradle
           cat > merge-one/target/bom.json <<'BOMEOF'
           {
@@ -5418,6 +5427,7 @@ jobs:
             "dependencies": []
           }
           BOMEOF
+          cp merge-one/target/bom.json merge-gap/one/target/bom.json
 
       - name: "Merge mode on the syft backend"
         id: merge-syft
@@ -5518,6 +5528,61 @@ jobs:
           backend: cyclonedx
           path_prefix: merge-none
           filename_prefix: sbom-merge-none
+
+      - name: "Merge mode with an invalid missing policy"
+        id: merge-bad-policy
+        continue-on-error: true
+        uses: $/
+        with:
+          mode: merge
+          backend: cyclonedx
+          path_prefix: merge-one
+          merge_missing_policy: ignore
+
+      - name: "Merge mode with an absolute reactor POM"
+        id: merge-absolute-pom
+        continue-on-error: true
+        uses: $/
+        with:
+          mode: merge
+          backend: cyclonedx
+          path_prefix: merge-one
+          merge_pom_file: /etc/hostname
+
+      - name: "Merge mode with a reactor POM outside path_prefix"
+        id: merge-escaping-pom
+        continue-on-error: true
+        uses: $/
+        with:
+          mode: merge
+          backend: cyclonedx
+          path_prefix: merge-one
+          merge_pom_file: ../merge-gap/pom.xml
+          filename_prefix: sbom-merge-escape
+
+      # A reactor module that wrote no BOM fails the merge by default,
+      # and merges the rest under the warn policy
+      - name: "Merge mode with a module that wrote no BOM"
+        id: merge-gap
+        continue-on-error: true
+        uses: $/
+        with:
+          mode: merge
+          backend: cyclonedx
+          path_prefix: merge-gap
+          filename_prefix: sbom-merge-gap
+
+      - name: "Merge mode with a module that wrote no BOM, warn"
+        id: merge-gap-warn
+        continue-on-error: true
+        uses: $/
+        with:
+          mode: merge
+          backend: cyclonedx
+          path_prefix: merge-gap
+          output_directory: ${{ runner.temp }}
+          filename_prefix: sbom-gap-warn
+          merge_missing_policy: warn
 
       - name: "Merge mode with no module BOM, fail_on_error false"
         id: merge-no-bom-soft
@@ -5898,6 +5963,17 @@ jobs:
           MERGE_NO_BOM_SOFT_BOMS: ${{ steps.merge-no-bom-soft.outputs.merge_bom_count }}
           # yamllint disable-line rule:line-length
           MERGE_OVER_INPUT_OUTCOME: ${{ steps.merge-over-input.outcome }}
+          MERGE_BAD_POLICY_OUTCOME: ${{ steps.merge-bad-policy.outcome }}
+          # yamllint disable-line rule:line-length
+          MERGE_ABSOLUTE_POM_OUTCOME: ${{ steps.merge-absolute-pom.outcome }}
+          # yamllint disable-line rule:line-length
+          MERGE_ESCAPING_POM_OUTCOME: ${{ steps.merge-escaping-pom.outcome }}
+          MERGE_GAP_OUTCOME: ${{ steps.merge-gap.outcome }}
+          MERGE_GAP_WARN_OUTCOME: ${{ steps.merge-gap-warn.outcome }}
+          # yamllint disable-line rule:line-length
+          MERGE_GAP_WARN_MISSING: ${{ steps.merge-gap-warn.outputs.merge_missing_bom_count }}
+          # yamllint disable-line rule:line-length
+          MERGE_GAP_WARN_BOMS: ${{ steps.merge-gap-warn.outputs.merge_bom_count }}
           COLLIDE_OUTCOME: ${{ steps.collide.outcome }}
           COLLIDE_DECOY_OUTCOME: ${{ steps.collide-decoy.outcome }}
           # yamllint disable-line rule:line-length
@@ -5965,6 +6041,10 @@ jobs:
             "merge-spec-mismatch:${MERGE_SPEC_MISMATCH_OUTCOME}" \
             "merge-no-bom:${MERGE_NO_BOM_OUTCOME}" \
             "merge-over-input:${MERGE_OVER_INPUT_OUTCOME}" \
+            "merge-bad-policy:${MERGE_BAD_POLICY_OUTCOME}" \
+            "merge-absolute-pom:${MERGE_ABSOLUTE_POM_OUTCOME}" \
+            "merge-escaping-pom:${MERGE_ESCAPING_POM_OUTCOME}" \
+            "merge-gap:${MERGE_GAP_OUTCOME}" \
             "hard-fail:${HARD_FAIL_OUTCOME}"; do
             test_name="${outcome_pair%%:*}"
             outcome="${outcome_pair#*:}"
@@ -6076,6 +6156,18 @@ jobs:
           elif ! jq -e '[.components[]?.name] | index("deploy-skip-app")' \
             "${DEPLOY_SKIP_QUIET_JSON}" > /dev/null; then
             echo "Quiet root-skip SBOM is missing the app module ❌"
+            errors=1
+          fi
+
+          # The warn policy merges the module that wrote a BOM and
+          # counts the one that did not
+          if [ "${MERGE_GAP_WARN_OUTCOME}" != "success" ] || \
+            [ "${MERGE_GAP_WARN_BOMS}" != "1" ] || \
+            [ "${MERGE_GAP_WARN_MISSING}" != "2" ]; then
+            echo "Merge under the warn policy did not merge the rest" \
+              "(${MERGE_GAP_WARN_OUTCOME}," \
+              "BOMs '${MERGE_GAP_WARN_BOMS}'," \
+              "missing '${MERGE_GAP_WARN_MISSING}') ❌"
             errors=1
           fi
 

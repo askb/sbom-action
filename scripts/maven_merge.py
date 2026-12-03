@@ -7,10 +7,14 @@ The action's merge mode runs this from the action's own directory as
 '-E -s -m scripts.maven_merge', on the interpreter actions/setup-python
 installed, so it uses the standard library alone:
 
-  python -m scripts.maven_merge --top <dir> --root-name <name>
-    --spec-version <v> --output <json-out> --report <report-out>
+  python -m scripts.maven_merge --top <dir> --pom <reactor-pom>
+    --root-name <name> --spec-version <v> --missing-policy <policy>
+    --output <json-out> --report <report-out>
 
-maven_discovery finds each module's target/bom.json. The merge keeps
+maven_discovery reads the reactor from <reactor-pom>, relative to <dir>,
+and finds each module's target/bom.json. A required module whose BOM
+did not merge fails the merge under the 'fail' policy, the default, and
+draws a warning under 'warn'. The merge keeps
 the shape grype-scan-action reads a dependency graph from: one
 synthetic root with an empty dependsOn, each module once and unscoped,
 each third-party component once at its strongest scope, and every edge.
@@ -30,7 +34,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
 
-from scripts.maven_discovery import discover, relative, shown, warn
+from scripts.maven_discovery import ReactorError, discover, relative, shown, warn
 
 AUTO = "auto"
 
@@ -306,12 +310,47 @@ def resolve_spec(boms: list[ModuleBom], requested: str) -> str:
     return spec
 
 
-def run(top: str, root_name: str, requested: str, output: str, report: str) -> None:
-    """Merge the module BOMs under ``top``, or raise MergeError."""
-    found = discover(top)
+MISSING_POLICIES = ("fail", "warn")
+
+
+@dataclass
+class Request:
+    """What the caller asks the merge for."""
+
+    top: str
+    pom: str
+    root_name: str
+    spec_version: str
+    missing_policy: str
+    output: str
+    report: str
+
+
+def check_gaps(gaps: list[str], top: str, policy: str) -> None:
+    """Fail on, or warn of, required modules whose BOM did not merge."""
+    names = [relative(path, top) for path in gaps]
+    if not names:
+        return
+    if policy == "fail":
+        raise MergeError(
+            f"{len(names)} reactor module{'' if len(names) == 1 else 's'} left"
+            + " no BOM to merge, so the document would miss"
+            + f" {'its' if len(names) == 1 else 'their'} dependencies:"
+            + f" {', '.join(names)}."
+            + " Bind cyclonedx-maven-plugin makeBom in every module, or set"
+            + " merge_missing_policy to 'warn' to merge the rest."
+        )
+    for name in names:
+        warn(f"The reactor module {name} left no BOM to merge.")
+
+
+def run(request: Request) -> None:
+    """Merge the reactor's module BOMs, or raise MergeError."""
+    top = request.top
+    found = discover(top, request.pom)
     if not found.boms:
         reason = (
-            "Merge mode found no target/bom.json beside a pom.xml under"
+            "Merge mode found no target/bom.json in a reactor module under"
             + " path_prefix: the build must run cyclonedx-maven-plugin"
             + " makeBom in each module."
         )
@@ -322,14 +361,15 @@ def run(top: str, root_name: str, requested: str, output: str, report: str) -> N
             if skipped:
                 reason += f" {len(skipped)} BOMs were skipped because {why}."
         raise MergeError(reason)
+    check_gaps(found.gaps, top, request.missing_policy)
     boms = [load(path, relative(path, top)) for path in found.boms]
-    spec = resolve_spec(boms, requested)
-    merged = merge(boms, root_name)
+    spec = resolve_spec(boms, request.spec_version)
+    merged = merge(boms, request.root_name)
 
-    with open(output, "w", encoding="utf-8") as handle:
+    with open(request.output, "w", encoding="utf-8") as handle:
         json.dump(merged.document, handle, indent=2)
         _ = handle.write("\n")
-    with open(report, "w", encoding="utf-8") as handle:
+    with open(request.report, "w", encoding="utf-8") as handle:
         json.dump(
             {
                 "spec_version": spec,
@@ -350,7 +390,7 @@ def run(top: str, root_name: str, requested: str, output: str, report: str) -> N
         f"SBOM: merged {len(found.boms)} module BOMs into {merged.modules}"
         + f" modules and {merged.others} other components; skipped"
         + f" {len(found.tracked)} tracked and {len(found.linked)} linked"
-        + f" BOMs; {len(found.missing)} pom.xml directories wrote no BOM."
+        + f" BOMs; {len(found.missing)} reactor modules wrote no BOM."
     )
 
 
@@ -360,20 +400,28 @@ def main(argv: list[str] | None = None) -> int:
         description="Merge the CycloneDX BOMs a Maven build wrote."
     )
     _ = parser.add_argument("--top", required=True)
+    _ = parser.add_argument("--pom", default="pom.xml")
     _ = parser.add_argument("--root-name", default="")
     _ = parser.add_argument("--spec-version", default=AUTO)
     _ = parser.add_argument("--output", required=True)
     _ = parser.add_argument("--report", required=True)
+    _ = parser.add_argument(
+        "--missing-policy", choices=MISSING_POLICIES, default="fail"
+    )
     arguments = parser.parse_args(argv)
     try:
         run(
-            cast("str", arguments.top),
-            cast("str", arguments.root_name),
-            cast("str", arguments.spec_version),
-            cast("str", arguments.output),
-            cast("str", arguments.report),
+            Request(
+                top=cast("str", arguments.top),
+                pom=cast("str", arguments.pom),
+                root_name=cast("str", arguments.root_name),
+                spec_version=cast("str", arguments.spec_version),
+                missing_policy=cast("str", arguments.missing_policy),
+                output=cast("str", arguments.output),
+                report=cast("str", arguments.report),
+            )
         )
-    except MergeError as error:
+    except (MergeError, ReactorError) as error:
         print(f"::error::{shown(str(error))}")
         return 1
     return 0

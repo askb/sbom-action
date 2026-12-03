@@ -1515,20 +1515,22 @@ runs:
               exit 1 ;;
           esac
         fi
-        # Merge mode reads <module>/target/bom.json, so a destination
-        # there would have the clearing below delete one of its inputs
-        # before the merge looks for them.
-        if [ "${MODE}" = "merge" ] && [ "${FILENAME_PREFIX}" = "bom" ] && \
-          [ "${OUTPUT_DIR##*/}" = "target" ] && \
-          { [ -e "${OUTPUT_DIR%/*}/pom.xml" ] || \
-            [ -L "${OUTPUT_DIR%/*}/pom.xml" ]; }; then
-          echo "Error: merge mode would overwrite a module BOM ❌"
-          printf 'Path: %s\n' \
-            "$(printf '%s' "${OUTPUT_DIR}/bom.json" | tr -d '\r\n')"
-          echo "output_directory and filename_prefix name a module's"
-          echo "target/bom.json, which merge mode reads. Choose another"
-          echo "filename_prefix or output_directory."
-          exit 1
+        # Merge mode reads each reactor module's target/bom.json, so a
+        # destination there would have the clearing below delete one
+        # of its inputs before the merge looks for them. The reactor
+        # names the modules, whatever their POM files are called; the
+        # script prints its own ::error::.
+        if [ "${MODE}" = "merge" ]; then
+          if [ -z "${PYTHON_CMD}" ] || [ ! -x "${PYTHON_CMD}" ]; then
+            echo "Error: setup-python provided no interpreter ❌"
+            exit 1
+          fi
+          if ! (cd -- "${GITHUB_ACTION_PATH}" && \
+            "${PYTHON_CMD}" -E -s -m scripts.maven_guard \
+              --top "${PROJECT_DIR}" --pom "${MERGE_POM_FILE}" \
+              --output "${OUTPUT_DIR}/${FILENAME_PREFIX}.json"); then
+            exit 1
+          fi
         fi
         mkdir -p -- "${OUTPUT_DIR}"
 

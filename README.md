@@ -1563,8 +1563,9 @@ follows its `<modules>` (or Maven 4 `<subprojects>`) recursively, by
 directory or by POM file, and finds each module's `target/bom.json`.
 It parses the POMs without running Maven, so a module path holding a
 `${...}` property, a POM that is not well-formed or declares a
-document type, a listed module with no POM, and one resolving outside
-`path_prefix` each fail the run by name. Nothing outside the reactor
+document type, in any encoding, a listed module with no POM, and one
+whose POM or directory resolves outside `path_prefix` each fail the
+run by name. Nothing outside the reactor
 counts: a project `maven-invoker-plugin` runs under `src/it`, a
 stray `target/bom.json` and a Maven repository inside the workspace
 yield no module, while a module the reactor lists under `src/it`
@@ -1582,13 +1583,17 @@ Two kinds of module are optional, merging when they wrote a BOM:
   declare nor inherit a dependency, so have nothing to scan. A parent
   that the merge cannot read within `path_prefix`, such as one Maven
   resolves from a repository through an empty `<relativePath/>`, may
-  carry dependencies, so its children stay required.
+  carry dependencies, so its children stay required. So do the
+  children of a `<parent>` whose groupId, artifactId or version
+  differs from the POM at its `relativePath`, which Maven then
+  resolves from a repository instead.
 
 The merge skips, with a warning, a `target/bom.json` the repository
 tracks, or one that it reaches through a symbolic link (`target` or
 `bom.json` itself), since neither counts as this build's output. An
-`output_directory` and `filename_prefix` that name a module's
-`target/bom.json` fail the run before it clears that file. Each
+`output_directory` and `filename_prefix` that name a reactor module's
+`target/bom.json`, whatever the name of its POM file, fail the run
+before it clears that file. Each
 reactor module with no BOM counts towards `merge_missing_bom_count`.
 A required module whose BOM did not merge, for want of one or
 because the merge skipped it, fails the run under

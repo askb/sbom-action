@@ -22,6 +22,7 @@ import subprocess
 from collections import deque
 from dataclasses import dataclass, field
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 BOM = os.path.join("target", "bom.json")
 
@@ -108,6 +109,10 @@ class Discovery:
     gaps: list[str] = field(default_factory=lambda: list[str]())
 
 
+# groupId, artifactId and version; None where the POM omits one.
+Coordinates = tuple[str | None, str | None, str | None]
+
+
 @dataclass
 class Pom:
     """What discovery reads from one module's POM."""
@@ -121,6 +126,10 @@ class Pom:
     declares_dependencies: bool
     # The parent's relativePath; None without a parent.
     parent: str | None
+    # The coordinates <parent> names, and the module's own, the
+    # parent's groupId and version standing in for any it omits.
+    parent_coordinates: Coordinates
+    coordinates: Coordinates
 
 
 def local(tag: str) -> str:
@@ -141,6 +150,31 @@ def text(element: ElementTree.Element) -> str:
     return (element.text or "").strip()
 
 
+def refuse_document_type(content: bytes, name: str) -> None:
+    """Raise when ``content`` declares a document type, in any encoding.
+
+    expat detects the encoding as ElementTree's parser does, and stops
+    at the declaration, before any entity it defines is expanded.
+    """
+
+    def refuse(*_: object) -> None:
+        raise ReactorError(f"{name} declares a document type; a POM carries none.")
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    try:
+        _ = parser.Parse(content, True)
+    except expat.ExpatError as error:
+        raise ReactorError(f"{name} is not well-formed XML: {error}.") from error
+
+
+def first(element: ElementTree.Element, *path: str) -> str | None:
+    """Return the text of the first element at ``path``, if any."""
+    found = children(element, *path)
+    return text(found[0]) if found else None
+
+
 def read_pom(path: str, top: str, listed: bool) -> Pom:
     """Parse the POM at ``path``, naming it relative to ``top`` on error."""
     name = relative(path, top)
@@ -151,8 +185,7 @@ def read_pom(path: str, top: str, listed: bool) -> Pom:
         raise ReactorError(f"Cannot read {name}: {error.strerror}.") from error
     # No POM carries a document type, and refusing one keeps entity
     # expansion out of a parser fed a checkout's contents.
-    if b"<!DOCTYPE" in content or b"<!ENTITY" in content:
-        raise ReactorError(f"{name} declares a document type; a POM carries none.")
+    refuse_document_type(content, name)
     try:
         project = ElementTree.fromstring(content)
     except ElementTree.ParseError as error:
@@ -187,6 +220,16 @@ def read_pom(path: str, top: str, listed: bool) -> Pom:
         aggregator=packaging == ["pom"],
         declares_dependencies=bool(dependencies),
         parent=parent,
+        parent_coordinates=(
+            first(project, "parent", "groupId"),
+            first(project, "parent", "artifactId"),
+            first(project, "parent", "version"),
+        ),
+        coordinates=(
+            first(project, "groupId") or first(project, "parent", "groupId"),
+            first(project, "artifactId"),
+            first(project, "version") or first(project, "parent", "version"),
+        ),
     )
 
 
@@ -228,7 +271,9 @@ def reactor(top: str, pom: str) -> list[Pom]:
         key = os.path.realpath(path)
         if key in seen:
             continue
-        if not within(path, top):
+        # The directory as well as the POM: a linked POM could pass,
+        # while discovery reads the BOM beside the link.
+        if not (within(path, top) and within(os.path.dirname(path), top)):
             raise ReactorError(
                 f"The reactor lists {relative(path, top)}, outside path_prefix."
             )
@@ -249,6 +294,19 @@ def reactor(top: str, pom: str) -> list[Pom]:
             for entry in found.optional_modules
         )
     return poms
+
+
+def names_parent(declared: Coordinates, parent: Pom) -> bool:
+    """Whether the POM at a module's relativePath is the parent it names.
+
+    Maven resolves the parent from a repository when that POM's
+    coordinates differ. An omitted coordinate, which Maven 4 infers
+    from the relativePath POM, matches.
+    """
+    return all(
+        wanted is None or wanted == actual
+        for wanted, actual in zip(declared, parent.coordinates)
+    )
 
 
 def required(poms: list[Pom], top: str) -> set[str]:
@@ -280,6 +338,8 @@ def required(poms: list[Pom], top: str) -> set[str]:
             return False
         if key not in by_path:
             by_path[key] = read_pom(target, top, False)
+        if not names_parent(found.parent_coordinates, by_path[key]):
+            return True
         return has_dependencies(by_path[key], visiting | {key})
 
     return {
@@ -288,6 +348,14 @@ def required(poms: list[Pom], top: str) -> set[str]:
         if found.listed
         and not (found.aggregator and not has_dependencies(found, frozenset()))
     }
+
+
+def module_boms(top: str, pom: str = "pom.xml") -> list[str]:
+    """Name the target/bom.json of each reactor module, links resolved."""
+    return [
+        os.path.realpath(os.path.join(found.directory, BOM))
+        for found in reactor(top, pom)
+    ]
 
 
 def discover(top: str, pom: str = "pom.xml") -> Discovery:

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from scripts import maven_merge
+from scripts import maven_guard, maven_merge
 
 ROOT_NAME = "example/project"
 
@@ -838,13 +838,96 @@ class ReactorDiscovery(MergeCase):
                 _ = (top / module / "pom.xml").write_text(written, encoding="utf-8")
                 if module == "parent/child":
                     _ = (top / "parent" / "pom.xml").write_text(
-                        pom("pom", body=dependency), encoding="utf-8"
+                        pom("pom", body="<artifactId>p</artifactId>" + dependency),
+                        encoding="utf-8",
                     )
 
                 _ = self.merge(top)
 
                 self.assert_fails()
                 self.assertIn(f": {module}.", self.log)
+
+    def test_a_local_parent_with_other_coordinates_proves_nothing(self) -> None:
+        """Maven resolves a parent the relativePath POM does not match."""
+        named = "<groupId>org.example</groupId><artifactId>{}</artifactId>"
+        parent = "<parent>" + named + "<version>1</version></parent>"
+        for wanted, fails in (("root", False), ("elsewhere", True)):
+            with self.subTest(parent=wanted):
+                top = self.top / wanted
+                reactor(top)
+                place(top, "child", None)
+                _ = (top / "child" / "pom.xml").write_text(
+                    pom("pom", body=parent.format(wanted)), encoding="utf-8"
+                )
+                root = named.format("root") + "<version>1</version>"
+                _ = (top / "pom.xml").write_text(
+                    pom("pom", ["api", "impl", "child"], root), encoding="utf-8"
+                )
+
+                _ = self.merge(top)
+
+                if fails:
+                    self.assert_fails()
+                    self.assertIn(": child.", self.log)
+                else:
+                    self.assert_passes()
+
+    def test_refuses_a_document_type_in_any_encoding(self) -> None:
+        """A UTF-16 POM cannot slip an entity past the check."""
+        reactor(self.top)
+        _ = (self.top / "api" / "pom.xml").write_bytes(
+            (
+                '<?xml version="1.0" encoding="UTF-16"?>'
+                + '<!DOCTYPE project [<!ENTITY x "jar">]>'
+                + "<project><packaging>&x;</packaging></project>"
+            ).encode("utf-16")
+        )
+
+        _ = self.merge()
+
+        self.assert_fails()
+        self.assertIn("api/pom.xml declares a document type", self.log)
+
+    def test_refuses_a_linked_pom_whose_module_lies_outside(self) -> None:
+        """A POM linked from outside path_prefix still has its BOM there."""
+        reactor(self.top)
+        sibling = self.top.parent / "sibling"
+        (sibling / "target").mkdir(parents=True)
+        place(self.top, "spare", None, False)
+        (sibling / "module.xml").symlink_to(self.top / "spare" / "pom.xml")
+        _ = (sibling / "target" / "bom.json").write_text(
+            json.dumps(module_bom(NETTY, [], {NETTY: []})), encoding="utf-8"
+        )
+        _ = (self.top / "pom.xml").write_text(
+            pom("pom", ["api", "impl", "../sibling/module.xml"]), encoding="utf-8"
+        )
+
+        _ = self.merge()
+
+        self.assert_fails()
+        self.assertIn("outside path_prefix", self.log)
+
+    def test_refuses_an_output_on_a_module_bom(self) -> None:
+        """maven_guard knows a module by the reactor, not its POM name."""
+        reactor(self.top)
+        place(self.top, "group", None)
+        _ = (self.top / "group" / "pom.xml").write_text(
+            pom("pom", ["leaf/module.xml"]), encoding="utf-8"
+        )
+        leaf = self.top / "group" / "leaf"
+        leaf.mkdir()
+        _ = (leaf / "module.xml").write_text(pom(), encoding="utf-8")
+        for output, status in ((leaf / "target" / "bom.json", 1), (self.out, 0)):
+            with self.subTest(output=output.name):
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    result = maven_guard.main(
+                        ["--top", str(self.top), "--output", str(output)]
+                    )
+
+                self.assertEqual(result, status, stdout.getvalue())
+                if status:
+                    self.assertIn("would overwrite the module BOM", stdout.getvalue())
 
     def test_ignores_projects_outside_the_reactor(self) -> None:
         """A built project no POM lists is not this reactor's module."""

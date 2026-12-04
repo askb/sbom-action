@@ -1561,12 +1561,13 @@ The reactor POM names the modules: `merge_pom_file`, relative to
 `path_prefix`, which must resolve within the workspace. The merge
 follows its `<modules>` (or Maven 4 `<subprojects>`) recursively, by
 directory or by POM file, and finds each module's `target/bom.json`.
-It parses the POMs without running Maven, so a module path holding a
-`${...}` property, a POM that is not well-formed or declares a
-document type, in any encoding, a listed module with no POM, and one
-whose POM or directory resolves outside `path_prefix` each fail the
-run by name. Nothing outside the reactor
-counts: a project `maven-invoker-plugin` runs under `src/it`, a
+As Maven does, it reads a backslash in a module path or a
+`relativePath` as a separator. It parses the POMs without running
+Maven, so a module path holding a `${...}` property, a POM that is
+not well-formed or declares a document type, in any encoding, a
+listed module with no POM, and one whose POM or directory resolves
+outside `path_prefix` each fail the run by name. Nothing outside the
+reactor counts: a project `maven-invoker-plugin` runs under `src/it`, a
 stray `target/bom.json` and a Maven repository inside the workspace
 yield no module, while a module the reactor lists under `src/it`
 merges like any other. Modules a reactor names beside its root
@@ -1586,7 +1587,10 @@ Two kinds of module are optional, merging when they wrote a BOM:
   carry dependencies, so its children stay required. So do the
   children of a `<parent>` whose groupId, artifactId or version
   differs from the POM at its `relativePath`, which Maven then
-  resolves from a repository instead.
+  resolves from a repository instead. A version range, such as
+  `[1,2)`, matches a version it holds, by Maven's ordering. A chain
+  of parents that leads back to a POM it already passed proves
+  nothing, so its module stays required.
 
 The merge skips, with a warning, a `target/bom.json` the repository
 tracks, or one that it reaches through a symbolic link (`target` or

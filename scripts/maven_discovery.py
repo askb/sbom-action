@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from xml.etree import ElementTree
 from xml.parsers import expat
 
+from scripts.maven_version import contains
+
 BOM = os.path.join("target", "bom.json")
 
 # core.fsmonitor is forced off, since a repository's own configuration
@@ -240,7 +242,15 @@ def module_pom(base: str, entry: str, owner: str) -> str:
             f"{owner} lists the module '{entry}', which discovery cannot"
             + " resolve without Maven; list it by a literal path."
         )
-    target = os.path.normpath(os.path.join(base, entry))
+    return locate(base, entry)
+
+
+def locate(base: str, entry: str) -> str:
+    """Resolve a module or relativePath ``entry`` from ``base`` to a POM.
+
+    Maven reads a backslash in either as a separator, on any system.
+    """
+    target = os.path.normpath(os.path.join(base, entry.replace("\\", "/")))
     return target if os.path.isfile(target) else os.path.join(target, "pom.xml")
 
 
@@ -310,11 +320,20 @@ def names_parent(declared: Coordinates, parent: Pom) -> bool:
 
     Maven resolves the parent from a repository when that POM's
     coordinates differ. An omitted coordinate, which Maven 4 infers
-    from the relativePath POM, matches.
+    from the relativePath POM, matches, as does a version in a declared
+    version range.
     """
-    return all(
-        wanted is None or wanted == actual
-        for wanted, actual in zip(declared, parent.coordinates)
+    (group, artifact, version), (found_group, found_artifact, found_version) = (
+        declared,
+        parent.coordinates,
+    )
+    return (
+        group in (None, found_group)
+        and artifact in (None, found_artifact)
+        and (
+            version in (None, found_version)
+            or (found_version is not None and contains(version, found_version))
+        )
     )
 
 
@@ -337,17 +356,16 @@ def required(poms: list[Pom], top: str) -> set[str]:
         # repository, out of discovery's sight.
         if not found.parent:
             return True
-        target = os.path.normpath(os.path.join(found.directory, found.parent))
-        if not os.path.isfile(target):
-            target = os.path.join(target, "pom.xml")
+        target = locate(found.directory, found.parent)
         if not (within(target, top) and os.path.isfile(target)):
             return True
         key = identity(target)
-        if key in visiting:
-            return False
         if key not in by_path:
             by_path[key] = read_pom(target, top, False)
         if not names_parent(found.parent_coordinates, by_path[key]):
+            return True
+        # Maven rejects a parent cycle; a revisit proves nothing.
+        if key in visiting:
             return True
         return has_dependencies(by_path[key], visiting | {key})
 
@@ -355,7 +373,10 @@ def required(poms: list[Pom], top: str) -> set[str]:
         found.directory
         for found in poms
         if found.listed
-        and not (found.aggregator and not has_dependencies(found, frozenset()))
+        and not (
+            found.aggregator
+            and not has_dependencies(found, frozenset({identity(found.path)}))
+        )
     }
 
 

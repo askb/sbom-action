@@ -850,14 +850,21 @@ class ReactorDiscovery(MergeCase):
     def test_a_local_parent_with_other_coordinates_proves_nothing(self) -> None:
         """Maven resolves a parent the relativePath POM does not match."""
         named = "<groupId>org.example</groupId><artifactId>{}</artifactId>"
-        parent = "<parent>" + named + "<version>1</version></parent>"
-        for wanted, fails in (("root", False), ("elsewhere", True)):
-            with self.subTest(parent=wanted):
-                top = self.top / wanted
+        parent = "<parent>" + named + "<version>{}</version></parent>"
+        for index, (wanted, version, fails) in enumerate(
+            (
+                ("root", "1", False),
+                ("root", "[1,2)", False),
+                ("root", "[1.0.1,2)", True),
+                ("elsewhere", "1", True),
+            )
+        ):
+            with self.subTest(parent=wanted, version=version):
+                top = self.top / str(index)
                 reactor(top)
                 place(top, "child", None)
                 _ = (top / "child" / "pom.xml").write_text(
-                    pom("pom", body=parent.format(wanted)), encoding="utf-8"
+                    pom("pom", body=parent.format(wanted, version)), encoding="utf-8"
                 )
                 root = named.format("root") + "<version>1</version>"
                 _ = (top / "pom.xml").write_text(
@@ -871,6 +878,73 @@ class ReactorDiscovery(MergeCase):
                     self.assertIn(": child.", self.log)
                 else:
                     self.assert_passes()
+
+    def test_a_revisited_parent_proves_nothing(self) -> None:
+        """A relativePath back to a visited POM must still name the parent.
+
+        root's parent is build/pom.xml, whose own parent, corporate,
+        Maven resolves from a repository: its default relativePath
+        points back at root, which is not corporate.
+        """
+        named = "<groupId>t</groupId><artifactId>{}</artifactId><version>1</version>"
+        root_bom = "pkg:maven/t/root@1?type=pom"
+        reactor(self.top)
+        place(self.top, ".", module_bom(root_bom, [], {root_bom: []}))
+        place(self.top, "child", None)
+        for path, body in (
+            (
+                "pom.xml",
+                named.format("root")
+                + "<parent>"
+                + named.format("build")
+                + "<relativePath>build/pom.xml</relativePath></parent>",
+            ),
+            (
+                "build/pom.xml",
+                named.format("build")
+                + "<parent>"
+                + named.format("corporate")
+                + "</parent>",
+            ),
+            ("child/pom.xml", "<parent>" + named.format("root") + "</parent>"),
+        ):
+            (self.top / path).parent.mkdir(exist_ok=True)
+            modules = ["api", "impl", "child"] if path == "pom.xml" else None
+            _ = (self.top / path).write_text(
+                pom("pom", modules, body), encoding="utf-8"
+            )
+
+        _ = self.merge()
+
+        self.assert_fails()
+        self.assertIn(": child.", self.log)
+
+    def test_reads_backslashes_as_separators(self) -> None:
+        """Maven takes either separator in a module or a relativePath."""
+        reactor(self.top)
+        place(self.top, "nested/app", module_bom(NETTY, [], {NETTY: []}), False)
+        place(self.top, "kid", None, False)
+        coordinates = (
+            "<groupId>t</groupId><artifactId>root</artifactId><version>1</version>"
+        )
+        _ = (self.top / "pom.xml").write_text(
+            pom("pom", ["api", "impl", "nested\\app", "kid"], coordinates),
+            encoding="utf-8",
+        )
+        _ = (self.top / "kid" / "pom.xml").write_text(
+            pom(
+                "pom",
+                body="<parent>"
+                + coordinates
+                + "<relativePath>..\\pom.xml</relativePath></parent>",
+            ),
+            encoding="utf-8",
+        )
+
+        _ = self.merge()
+
+        self.assert_passes()
+        self.assertIn("Merged nested/app/target/bom.json", self.log)
 
     def test_refuses_a_document_type_in_any_encoding(self) -> None:
         """A UTF-16 POM cannot slip an entity past the check."""

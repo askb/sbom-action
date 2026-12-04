@@ -581,7 +581,7 @@ class SbomMergeContract(MergeCase):
         place(self.top, "api", module_bom(API, [], {API: []}))
 
         with mock.patch(
-            "scripts.maven_discovery.subprocess.run",
+            "scripts.maven_tracked.subprocess.run",
             side_effect=FileNotFoundError("git"),
         ):
             _ = self.merge()

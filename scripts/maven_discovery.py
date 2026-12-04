@@ -4,7 +4,10 @@
 """Find the module BOMs a Maven build wrote, for maven_merge.
 
 The reactor POM names the modules: those under <modules> (or Maven 4's
-<subprojects>), followed recursively. Each module whose build binds
+<subprojects>), followed recursively. Maven 4 gives a pom-packaged POM
+of a later model than 4.0.0 that carries neither list its direct
+subdirectories holding a pom.xml, so discovery does too. Each module
+whose build binds
 cyclonedx-maven-plugin's makeBom leaves target/bom.json beside its POM.
 A BOM the repository owning its module tracks, or one behind a symlink,
 is not the build's output and is skipped with a warning.
@@ -124,6 +127,8 @@ class Pom:
     listed: bool
     modules: list[str]
     optional_modules: list[str]
+    # Maven 4 finds this POM's subprojects itself: it lists none.
+    implicit: bool
     aggregator: bool
     declares_dependencies: bool
     # The parent's relativePath; None without a parent.
@@ -203,6 +208,9 @@ def read_pom(path: str, top: str, listed: bool) -> Pom:
         ]
 
     packaging = [text(entry) for entry in children(project, "packaging")]
+    # modelVersion is optional from 4.1.0, where the namespace gives it.
+    model = first(project, "modelVersion") or project.tag.rpartition("}")[0][-5:]
+    lists = children(project, "modules") + children(project, "subprojects")
     dependencies = children(project, "dependencies", "dependency") + children(
         project, "profiles", "profile", "dependencies", "dependency"
     )
@@ -219,6 +227,7 @@ def read_pom(path: str, top: str, listed: bool) -> Pom:
         listed=listed,
         modules=module_paths(),
         optional_modules=module_paths("profiles", "profile"),
+        implicit=packaging == ["pom"] and not lists and model not in ("", "4.0.0"),
         aggregator=packaging == ["pom"],
         declares_dependencies=bool(dependencies),
         parent=parent,
@@ -252,6 +261,22 @@ def locate(base: str, entry: str) -> str:
     """
     target = os.path.normpath(os.path.join(base, entry.replace("\\", "/")))
     return target if os.path.isfile(target) else os.path.join(target, "pom.xml")
+
+
+def subdirectories(directory: str) -> list[str]:
+    """Name the direct subdirectories of ``directory`` holding a pom.xml.
+
+    These are the subprojects Maven 4 gives a POM that lists none.
+    """
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return []
+    return [
+        name
+        for name in names
+        if os.path.isfile(os.path.join(directory, name, "pom.xml"))
+    ]
 
 
 def within(path: str, top: str) -> bool:
@@ -293,9 +318,16 @@ def reactor(top: str, pom: str) -> list[Pom]:
         # The directory as well as the POM: a linked POM could pass,
         # while discovery reads the BOM beside the link.
         if not (within(path, top) and within(os.path.dirname(path), top)):
-            raise ReactorError(
-                f"The reactor lists {relative(path, top)}, outside path_prefix."
+            if listed:
+                raise ReactorError(
+                    f"The reactor lists {relative(path, top)}, outside path_prefix."
+                )
+            # The build may never have activated the profile.
+            warn(
+                f"Skipped {relative(path, top)}: only a profile lists it,"
+                + " and it lies outside path_prefix."
             )
+            continue
         if not os.path.isfile(path):
             if listed:
                 raise ReactorError(
@@ -308,6 +340,9 @@ def reactor(top: str, pom: str) -> list[Pom]:
         owner = relative(path, top)
         for entry in found.modules:
             queue.append((module_pom(found.directory, entry, owner), listed))
+        if found.implicit:
+            for name in subdirectories(found.directory):
+                queue.append((os.path.join(found.directory, name, "pom.xml"), listed))
         optional.extend(
             module_pom(found.directory, entry, owner)
             for entry in found.optional_modules

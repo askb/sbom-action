@@ -1561,12 +1561,18 @@ The reactor POM names the modules: `merge_pom_file`, relative to
 `path_prefix`, which must resolve within the workspace. The merge
 follows its `<modules>` (or Maven 4 `<subprojects>`) recursively, by
 directory or by POM file, and finds each module's `target/bom.json`.
+Maven 4 gives a `pom`-packaged POM of a model later than 4.0.0 that
+carries neither list its direct subdirectories holding a `pom.xml`,
+and the merge follows those too; an empty `<subprojects/>` lists none.
 As Maven does, it reads a backslash in a module path or a
 `relativePath` as a separator. It parses the POMs without running
 Maven, so a module path holding a `${...}` property, a POM that is
 not well-formed or declares a document type, in any encoding, a
 listed module with no POM, and one whose POM or directory resolves
-outside `path_prefix` each fail the run by name. Nothing outside the
+outside `path_prefix` each fail the run by name. The merge skips,
+with a warning, a module outside `path_prefix` that a `<profile>`
+lists and the reactor does not, since the build may never have
+activated the profile. Nothing outside the
 reactor counts: a project `maven-invoker-plugin` runs under `src/it`, a
 stray `target/bom.json` and a Maven repository inside the workspace
 yield no module, while a module the reactor lists under `src/it`

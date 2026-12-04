@@ -1073,6 +1073,54 @@ class ReactorDiscovery(MergeCase):
         self.assert_passes()
         self.assertEqual(self.refs(), sorted([API, GUAVA]))
 
+    def test_follows_the_subprojects_maven_4_finds_itself(self) -> None:
+        """A later-model aggregator listing nothing builds its subdirectories."""
+        later = (
+            '<project xmlns="http://maven.apache.org/POM/4.1.0">'
+            + "<packaging>pom</packaging>{}</project>"
+        )
+        place(self.top, "api", module_bom(API, [library(GUAVA)], {API: [GUAVA]}), False)
+        place(self.top, "impl", None, False)
+        place(self.top, "docs/deep", None, False)
+        for case, written, failing in (
+            ("implicit", later.format(""), "impl"),
+            ("profile", later.format("<profiles><profile/></profiles>"), "impl"),
+            ("empty list", later.format("<subprojects/>"), None),
+            ("listed", later.format("<modules><module>api</module></modules>"), None),
+            ("4.0.0", pom("pom"), None),
+        ):
+            with self.subTest(case=case):
+                _ = (self.top / "pom.xml").write_text(written, encoding="utf-8")
+
+                _ = self.merge()
+
+                self.assertNotIn("deep", self.log, "only direct subdirectories")
+                if failing:
+                    self.assert_fails()
+                    self.assertIn(f": {failing}.", self.log)
+                else:
+                    self.assertNotIn("impl", self.log)
+
+    def test_skips_a_profile_module_outside_the_path_prefix(self) -> None:
+        """A module only a profile lists may be unbuilt, wherever it lies."""
+        reactor(self.top)
+        outside = self.top.parent / "other"
+        outside.mkdir()
+        _ = (outside / "pom.xml").write_text(pom(), encoding="utf-8")
+        profiles = (
+            "<profiles><profile><modules><module>../other</module>"
+            + "</modules></profile></profiles>"
+        )
+        _ = (self.top / "pom.xml").write_text(
+            pom("pom", ["api", "impl"], profiles), encoding="utf-8"
+        )
+
+        _ = self.merge()
+
+        self.assert_passes()
+        self.assertIn("::warning::Skipped ../other/pom.xml: only a profile", self.log)
+        self.assertEqual(self.refs(), sorted([API, IMPL, GUAVA, NETTY]))
+
     def test_fails_on_a_reactor_it_cannot_read(self) -> None:
         """A missing, malformed or unresolvable reactor fails by name."""
         outside = self.top.parent / "outside"

@@ -3928,7 +3928,7 @@ runs:
           merge_line+=" ${merge_modules} modules and ${merge_others} other"
           merge_line+=" components; ${merge_skipped} tracked or linked BOMs"
           merge_line+=" skipped;"
-          merge_line+=" ${merge_missing} pom.xml directories wrote no BOM"
+          merge_line+=" ${merge_missing} reactor modules wrote no BOM"
         fi
 
         echo "SBOM generation complete: ${component_count} components ✅"
